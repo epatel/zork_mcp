@@ -4,7 +4,7 @@ defmodule ZorkMcp.Mcp.Router do
 
   Supports:
   - POST /mcp - Handle JSON-RPC requests
-  - GET /mcp - SSE streaming (for future use)
+  - GET /mcp - SSE streaming with keep-alive heartbeat
   - DELETE /mcp - Terminate session
   """
   use Plug.Router
@@ -74,18 +74,27 @@ defmodule ZorkMcp.Mcp.Router do
     end
   end
 
-  # MCP endpoint - GET for SSE streaming
+  # MCP endpoint - GET for SSE streaming with keep-alive
   get "/mcp" do
     session_id = get_session_id(conn)
 
     if session_id && SessionManager.session_exists?(session_id) do
-      conn
-      |> put_resp_header("mcp-session-id", session_id)
-      |> put_resp_content_type("text/event-stream")
-      |> put_resp_header("cache-control", "no-cache")
-      |> put_resp_header("connection", "keep-alive")
-      |> send_chunked(200)
-      |> send_sse_event("connected", %{"status" => "ok"})
+      # Monitor the session so we close the stream if it terminates
+      [{session_pid, _}] = Registry.lookup(ZorkMcp.SessionRegistry, session_id)
+      ref = Process.monitor(session_pid)
+
+      conn =
+        conn
+        |> put_resp_header("mcp-session-id", session_id)
+        |> put_resp_content_type("text/event-stream")
+        |> put_resp_header("cache-control", "no-cache")
+        |> put_resp_header("connection", "keep-alive")
+        |> send_chunked(200)
+
+      case send_sse_event(conn, "connected", %{"status" => "ok"}) do
+        {:ok, conn} -> sse_keepalive_loop(conn, ref)
+        {:error, _} -> conn
+      end
     else
       send_resp(conn, 400, "Session ID required")
     end
@@ -109,6 +118,23 @@ defmodule ZorkMcp.Mcp.Router do
     send_resp(conn, 404, "Not Found")
   end
 
+  # SSE keep-alive loop - sends periodic heartbeat comments to prevent disconnect
+  defp sse_keepalive_loop(conn, session_ref) do
+    keepalive_ms = Application.get_env(:zork_mcp, :sse_keepalive_interval_ms, 30_000)
+
+    receive do
+      {:DOWN, ^session_ref, :process, _, _} ->
+        # Session terminated, close the SSE stream
+        conn
+    after
+      keepalive_ms ->
+        case chunk(conn, ": keepalive\n\n") do
+          {:ok, conn} -> sse_keepalive_loop(conn, session_ref)
+          {:error, _} -> conn
+        end
+    end
+  end
+
   # Helpers
 
   defp get_session_id(conn) do
@@ -120,9 +146,6 @@ defmodule ZorkMcp.Mcp.Router do
 
   defp send_sse_event(conn, event, data) do
     message = "event: #{event}\ndata: #{Jason.encode!(data)}\n\n"
-    case chunk(conn, message) do
-      {:ok, conn} -> conn
-      {:error, _} -> conn
-    end
+    chunk(conn, message)
   end
 end
